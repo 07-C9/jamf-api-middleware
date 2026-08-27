@@ -47,9 +47,14 @@ FAKE_INVENTORY_RESPONSE = json.dumps({
 def _reset_jamf_caches():
     jamf._cached_secrets = None
     jamf._secrets_client = None
+    jamf._cached_token = None
+    _real_sleep = jamf._sleep
+    jamf._sleep = lambda s: None
     yield
     jamf._cached_secrets = None
     jamf._secrets_client = None
+    jamf._cached_token = None
+    jamf._sleep = _real_sleep
 
 
 def _mock_secrets_client():
@@ -153,9 +158,10 @@ def test_validate_device_returns_error_on_lookup_failure(mock_urlopen, mock_get_
         url="https://test.jamfcloud.com/api/v1/computers-inventory",
         code=500, msg="Internal Server Error", hdrs=None, fp=None,
     )
+    # The lookup is idempotent, so a transient 5xx is retried; here every attempt fails.
     mock_urlopen.side_effect = [
         _make_http_response(FAKE_TOKEN_RESPONSE),
-        error,
+        error, error, error,
     ]
 
     ctx, err = jamf.validate_device(DEVICE_SERIAL, DEVICE_UDID)
@@ -163,6 +169,7 @@ def test_validate_device_returns_error_on_lookup_failure(mock_urlopen, mock_get_
     assert ctx is None
     assert err is not None
     assert err["code"] == "LOOKUP_FAILED"
+    assert mock_urlopen.call_count == 1 + jamf._MAX_ATTEMPTS  # 1 token + 3 lookup attempts
 
 
 @patch("jamf._get_secrets_client")
@@ -193,3 +200,98 @@ def test_send_mdm_command_posts_correct_payload(mock_urlopen, mock_get_client):
     assert payload["commandData"]["commandType"] == "ERASE_DEVICE"
     assert payload["commandData"]["pin"] == "000000"
     assert payload["commandData"]["obliterationBehavior"] == "DoNotObliterate"
+
+
+# --- token caching + retry hardening ---
+
+
+@patch("jamf._get_secrets_client")
+@patch("jamf.urllib.request.urlopen")
+def test_token_is_cached_and_reused(mock_urlopen, mock_get_client):
+    mock_get_client.return_value = _mock_secrets_client()
+    token_resp = json.dumps({"access_token": "cached-tok", "expires_in": 1200}).encode()
+    mock_urlopen.side_effect = [_make_http_response(token_resp)]
+
+    t1 = jamf._get_token("https://test.jamfcloud.com", "id", "secret")
+    t2 = jamf._get_token("https://test.jamfcloud.com", "id", "secret")
+
+    assert t1 == t2 == "cached-tok"
+    assert mock_urlopen.call_count == 1  # minted once, then served from cache
+
+
+@patch("jamf._get_secrets_client")
+@patch("jamf.urllib.request.urlopen")
+def test_transient_lookup_error_is_retried_then_succeeds(mock_urlopen, mock_get_client):
+    mock_get_client.return_value = _mock_secrets_client()
+    error = urllib.error.HTTPError(
+        url="https://test.jamfcloud.com/api/v1/computers-inventory",
+        code=503, msg="Service Unavailable", hdrs=None, fp=None,
+    )
+    mock_urlopen.side_effect = [
+        _make_http_response(FAKE_TOKEN_RESPONSE),
+        error,                                         # first lookup attempt fails transiently
+        _make_http_response(FAKE_INVENTORY_RESPONSE),  # retry succeeds
+    ]
+
+    ctx, err = jamf.validate_device(DEVICE_SERIAL, DEVICE_UDID)
+
+    assert err is None
+    assert ctx is not None
+    assert mock_urlopen.call_count == 3  # token + 2 lookup attempts
+
+
+@patch("jamf._get_secrets_client")
+@patch("jamf.urllib.request.urlopen")
+def test_lookup_retries_a_network_urlerror(mock_urlopen, mock_get_client):
+    mock_get_client.return_value = _mock_secrets_client()
+    mock_urlopen.side_effect = [
+        _make_http_response(FAKE_TOKEN_RESPONSE),
+        urllib.error.URLError("connection reset"),
+        _make_http_response(FAKE_INVENTORY_RESPONSE),
+    ]
+
+    ctx, err = jamf.validate_device(DEVICE_SERIAL, DEVICE_UDID)
+
+    assert err is None
+    assert ctx is not None
+
+
+@patch("jamf._get_secrets_client")
+@patch("jamf.urllib.request.urlopen")
+def test_erase_command_is_never_retried(mock_urlopen, mock_get_client):
+    """Safety: a destructive write must not be retried - a 5xx after Jamf accepted the
+    command could otherwise send a second wipe."""
+    mock_get_client.return_value = _mock_secrets_client()
+    error = urllib.error.HTTPError(
+        url="https://test.jamfcloud.com/api/v2/mdm/commands",
+        code=500, msg="Internal Server Error", hdrs=None, fp=None,
+    )
+    mock_urlopen.side_effect = [error]
+
+    with pytest.raises(urllib.error.HTTPError):
+        jamf.send_mdm_command("https://test.jamfcloud.com", "tok", MANAGEMENT_ID,
+                              {"commandType": "ERASE_DEVICE"})
+
+    assert mock_urlopen.call_count == 1  # exactly one attempt, no retry
+
+
+@patch("jamf._get_secrets_client")
+@patch("jamf.urllib.request.urlopen")
+def test_stale_token_401_triggers_refresh_and_retry(mock_urlopen, mock_get_client):
+    mock_get_client.return_value = _mock_secrets_client()
+    unauth = urllib.error.HTTPError(
+        url="https://test.jamfcloud.com/api/v1/computers-inventory",
+        code=401, msg="Unauthorized", hdrs=None, fp=None,
+    )
+    mock_urlopen.side_effect = [
+        _make_http_response(FAKE_TOKEN_RESPONSE),      # initial token
+        unauth,                                        # lookup rejects the (stale) token
+        _make_http_response(FAKE_TOKEN_RESPONSE),      # forced re-mint
+        _make_http_response(FAKE_INVENTORY_RESPONSE),  # lookup now succeeds
+    ]
+
+    ctx, err = jamf.validate_device(DEVICE_SERIAL, DEVICE_UDID)
+
+    assert err is None
+    assert ctx is not None
+    assert mock_urlopen.call_count == 4

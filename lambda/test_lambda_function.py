@@ -154,9 +154,14 @@ os.environ.setdefault("SECRETS_ARN", "arn:aws:secretsmanager:us-west-2:000000000
 def _reset_jamf_caches():
     jamf._cached_secrets = None
     jamf._secrets_client = None
+    jamf._cached_token = None
+    _real_sleep = jamf._sleep
+    jamf._sleep = lambda s: None
     yield
     jamf._cached_secrets = None
     jamf._secrets_client = None
+    jamf._cached_token = None
+    jamf._sleep = _real_sleep
 
 
 VALID_EVENT = _make_event({
@@ -326,6 +331,24 @@ def test_erase_command_failure_returns_error(mock_urlopen, mock_get_client):
         _make_http_response(FAKE_TOKEN_RESPONSE),
         _make_http_response(FAKE_INVENTORY_RESPONSE),
         error_on_erase,
+    ]
+
+    result = lambda_handler(VALID_EVENT, None)
+    body = json.loads(result["body"])
+    assert result["statusCode"] == 500
+    assert body["code"] == "ERASE_FAILED"
+
+
+@patch("jamf._get_secrets_client")
+@patch("jamf.urllib.request.urlopen")
+def test_erase_network_error_returns_error(mock_urlopen, mock_get_client):
+    """A URLError (network/DNS/timeout) from the erase call must return a clean 500, not an
+    unhandled exception. The erase itself is not retried (destructive)."""
+    mock_get_client.return_value = _mock_secrets_client()
+    mock_urlopen.side_effect = [
+        _make_http_response(FAKE_TOKEN_RESPONSE),
+        _make_http_response(FAKE_INVENTORY_RESPONSE),
+        urllib.error.URLError("connection reset"),
     ]
 
     result = lambda_handler(VALID_EVENT, None)

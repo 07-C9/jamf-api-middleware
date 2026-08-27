@@ -42,8 +42,8 @@ lambda/
   jamf.py              # Jamf Pro API client: OAuth, device lookup by serial,
                        # UDID validation, v2 MDM commands
   lambda_function.py   # input validation, action dispatch, erase action handler
-  test_jamf.py         # 6 tests
-  test_lambda_function.py  # 16 tests
+  test_jamf.py         # 11 tests
+  test_lambda_function.py  # 17 tests
 ```
 
 `lambda_function.py` dispatches on an `action` field through an `ACTIONS` dict. One action is included: `erase`, which sends an MDM Erase All Content and Settings command with Bootstrap Token and obliteration-behavior checks. Adding an action is a handler function and a dict entry (see below).
@@ -158,10 +158,12 @@ Then add an API Gateway resource for the action, and if its Jamf privileges diff
 3. Use the v2 MDM endpoint, not v1. `POST /api/v1/computer-inventory/{id}/erase` does not support `obliterationBehavior`. `POST /api/v2/mdm/commands` does.
 4. Lookup by serial uses RSQL filtering, not a direct endpoint: `GET /api/v1/computers-inventory?filter=hardware.serialNumber=="SERIAL"`. Expect zero or one result and treat anything else as a failure.
 5. API Gateway's plain `TLS_1_2` security policy value only works on custom domains. On the API itself, use the enhanced policy names (step 6 above), which also require `endpointAccessMode`.
+6. Jamf's OAuth token endpoint rate-limits under rapid repeated auth. Minting a fresh token per request is fine at low volume but fails under an enrollment burst. `jamf.py` caches the bearer token across warm Lambda invocations until it nears expiry, and re-mints on a 401.
+7. Transient Jamf failures (429, 5xx, network blips) are retried, but only for idempotent calls: token acquisition and inventory lookup. The erase command is never retried. A 5xx returned after Jamf already accepted the wipe would make a retry send a second one. Retry reads and idempotent sets; never retry a destructive write.
 
 ## Testing
 
-The test suite needs no AWS or Jamf access: `cd lambda && python3 -m pytest` (22 tests).
+The test suite needs no AWS or Jamf access: `cd lambda && python3 -m pytest` (28 tests).
 
 Against the deployed pipeline, a fake serial like `TEST123456` exercises gateway auth, the secret read, Jamf OAuth, and the inventory lookup, and returns `DEVICE_NOT_FOUND` without touching any real device. Useful as a smoke test after infrastructure changes. Test destructive actions on a device you can afford to lose before scoping any policy wider.
 

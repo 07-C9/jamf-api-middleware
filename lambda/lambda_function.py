@@ -29,6 +29,12 @@ def _response(status_code, code, message):
     }
 
 
+def _err_detail(e):
+    # HTTPError carries code+reason; URLError carries only reason. Keep the phrase stable
+    # ("Erase command failed") so downstream alerting can still classify it.
+    return f"{e.code} {e.reason}" if isinstance(e, urllib.error.HTTPError) else str(e)
+
+
 def _validate_request(body):
     serial = body.get("serial", "")
     udid = body.get("udid", "")
@@ -76,8 +82,8 @@ def _handle_erase(validated):
             "pin": "000000",
             "obliterationBehavior": "DoNotObliterate",
         })
-    except urllib.error.HTTPError as e:
-        logger.error("Erase command failed: %d %s serial=%s", e.code, e.reason, serial)
+    except (urllib.error.HTTPError, urllib.error.URLError) as e:
+        logger.error("Erase command failed: %s serial=%s", _err_detail(e), serial)
         return _response(500, "ERASE_FAILED", "Failed to send erase command to Jamf Pro")
 
     logger.info("Erase command sent: serial=%s management_id=%s", serial, management_id)
