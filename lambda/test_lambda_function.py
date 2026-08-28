@@ -355,3 +355,65 @@ def test_erase_network_error_returns_error(mock_urlopen, mock_get_client):
     body = json.loads(result["body"])
     assert result["statusCode"] == 500
     assert body["code"] == "ERASE_FAILED"
+
+
+def _context_with_remaining(millis):
+    ctx = MagicMock()
+    ctx.get_remaining_time_in_millis.return_value = millis
+    return ctx
+
+
+@patch("jamf._get_secrets_client")
+@patch("jamf.urllib.request.urlopen")
+def test_erase_read_phase_timeout_returns_erase_failed(mock_urlopen, mock_get_client):
+    """A read-phase socket timeout on the erase POST is normalized to URLError and returns a clean
+    ERASE_FAILED 500 - it must not escape uncaught as an API Gateway 502."""
+    mock_get_client.return_value = _mock_secrets_client()
+    mock_urlopen.side_effect = [
+        _make_http_response(FAKE_TOKEN_RESPONSE),
+        _make_http_response(FAKE_INVENTORY_RESPONSE),
+        TimeoutError("read timed out"),
+    ]
+
+    result = lambda_handler(VALID_EVENT, None)
+    body = json.loads(result["body"])
+    assert result["statusCode"] == 500
+    assert body["code"] == "ERASE_FAILED"
+
+
+@patch("jamf._get_secrets_client")
+@patch("jamf.urllib.request.urlopen")
+def test_malformed_jamf_response_returns_internal_error(mock_urlopen, mock_get_client):
+    """A malformed 2xx body raises JSONDecodeError deep in the client; the handler's last-resort guard
+    turns it into a clean INTERNAL_ERROR 500 instead of an uncaught crash."""
+    mock_get_client.return_value = _mock_secrets_client()
+    mock_urlopen.side_effect = [
+        _make_http_response(FAKE_TOKEN_RESPONSE),
+        _make_http_response(b"{ this is not valid json"),
+    ]
+
+    result = lambda_handler(VALID_EVENT, None)
+    body = json.loads(result["body"])
+    assert result["statusCode"] == 500
+    assert body["code"] == "INTERNAL_ERROR"
+
+
+@patch("jamf._get_secrets_client")
+@patch("jamf.urllib.request.urlopen")
+def test_context_deadline_bounds_socket_timeout(mock_urlopen, mock_get_client):
+    """The handler derives a deadline from the Lambda context and threads it down, so the socket
+    timeout on each Jamf call is bounded by the remaining budget, not the full per-call cap."""
+    mock_get_client.return_value = _mock_secrets_client()
+    mock_urlopen.side_effect = [
+        _make_http_response(FAKE_TOKEN_RESPONSE),
+        _make_http_response(FAKE_INVENTORY_RESPONSE),
+        _make_http_response(FAKE_ERASE_RESPONSE),
+    ]
+
+    result = lambda_handler(VALID_EVENT, _context_with_remaining(6000))  # 6s remaining
+    body = json.loads(result["body"])
+    assert result["statusCode"] == 200
+    assert body["code"] == "SUCCESS"
+
+    first_timeout = mock_urlopen.call_args_list[0].kwargs["timeout"]
+    assert jamf._MIN_ATTEMPT_BUDGET <= first_timeout < jamf._HTTP_TIMEOUT

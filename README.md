@@ -43,7 +43,8 @@ lambda/
                        # UDID validation, v2 MDM commands
   lambda_function.py   # input validation, action dispatch, erase action handler
   test_jamf.py         # 11 tests
-  test_lambda_function.py  # 17 tests
+  test_jamf_timeout.py     # 19 tests
+  test_lambda_function.py  # 20 tests
 ```
 
 `lambda_function.py` dispatches on an `action` field through an `ACTIONS` dict. One action is included: `erase`, which sends an MDM Erase All Content and Settings command with Bootstrap Token and obliteration-behavior checks. Adding an action is a handler function and a dict entry (see below).
@@ -64,7 +65,7 @@ curl -s -X POST "${GATEWAY_URL}/erase" \
   -d "{\"action\":\"erase\",\"serial\":\"${SERIAL}\",\"udid\":\"${UDID}\"}"
 ```
 
-Responses are JSON with `status`, `code`, and `message`. Error codes are explicit: `DEVICE_NOT_FOUND`, `UDID_MISMATCH`, `BST_NOT_ESCROWED`, `LOOKUP_FAILED`, `JAMF_AUTH_FAILED`, `VALIDATION_ERROR`, `INVALID_DEVICE_RECORD`, `ERASE_FAILED`. Client scripts should read the body's `code` field before falling back to HTTP status. API Gateway itself returns a bodyless 403 (bad key) and 429 (throttled), but a 403 from the Lambda means `UDID_MISMATCH`, which is a different problem than a bad key.
+Responses are JSON with `status`, `code`, and `message`. Error codes are explicit: `DEVICE_NOT_FOUND`, `UDID_MISMATCH`, `BST_NOT_ESCROWED`, `LOOKUP_FAILED`, `JAMF_AUTH_FAILED`, `VALIDATION_ERROR`, `INVALID_DEVICE_RECORD`, `ERASE_FAILED`, `INTERNAL_ERROR`. Client scripts should read the body's `code` field before falling back to HTTP status. `INTERNAL_ERROR` (500) is the catch-all for an unexpected middleware failure, including a Jamf call that exhausts the invocation deadline. API Gateway itself returns a bodyless 403 (bad key) and 429 (throttled), but a 403 from the Lambda means `UDID_MISMATCH`, which is a different problem than a bad key.
 
 ## Security model
 
@@ -76,6 +77,12 @@ Responses are JSON with `status`, `code`, and `message`. Error codes are explici
 - Destructive actions get extra checks. The erase handler refuses devices without an escrowed Bootstrap Token and sends `obliterationBehavior: DoNotObliterate`, so a device that cannot perform EACS fails cleanly instead of obliterating into an OS reinstall.
 
 Trade-off: this is a shared-key-per-tool design, not per-device authentication. For per-device secrets and broader API access, see ChippewaChris's Gustave design (per-device secrets bootstrapped through MDM-delivered configuration profiles, described in MacAdmins Slack #jamf-api). For self-targeting actions validated against device identity, a key plus an identity check is the common pattern.
+
+## Reliability
+
+Every Jamf API call is bounded by a socket timeout and by an overall per-invocation deadline. The deadline is the smaller of the Lambda's remaining time and API Gateway's 29-second integration timeout, minus a small margin. A slow or hanging Jamf returns a clean, logged error before that ceiling instead of riding the Lambda to its own 30-second timeout and returning a bodyless 502.
+
+Idempotent calls (token acquisition, inventory lookup) retry transient failures within the deadline and stop once the remaining budget cannot cover another attempt. The erase command is never retried. Any exception a handler does not translate is caught and returned as `INTERNAL_ERROR` (500) with a logged stack trace, so a failure is never silently dropped at the gateway.
 
 ## Jamf Pro setup
 
@@ -163,7 +170,7 @@ Then add an API Gateway resource for the action, and if its Jamf privileges diff
 
 ## Testing
 
-The test suite needs no AWS or Jamf access: `cd lambda && python3 -m pytest` (28 tests).
+The test suite needs no AWS or Jamf access: `cd lambda && python3 -m pytest` (50 tests).
 
 Against the deployed pipeline, a fake serial like `TEST123456` exercises gateway auth, the secret read, Jamf OAuth, and the inventory lookup, and returns `DEVICE_NOT_FOUND` without touching any real device. Useful as a smoke test after infrastructure changes. Test destructive actions on a device you can afford to lose before scoping any policy wider.
 

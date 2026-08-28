@@ -21,36 +21,84 @@ _MAX_ATTEMPTS = 3
 _BACKOFF_BASE = 0.5          # seconds; doubled each retry (0.5, 1.0)
 _TOKEN_SAFETY_MARGIN = 60    # refresh a cached token this many seconds before it expires
 
+# Every Jamf HTTP call is bounded so a slow or hanging Jamf cannot block the Lambda to its 30s kill.
+_HTTP_TIMEOUT = 10.0         # hard socket timeout (seconds) on a single Jamf call
+_APIGW_TIMEOUT = 29.0        # API Gateway REST integration hard timeout; return before this regardless
+                             # of the Lambda's own configured timeout
+_DEADLINE_MARGIN = 4.0       # budget (seconds) left unused so a clean error returns before the ceiling
+_MIN_ATTEMPT_BUDGET = 1.0    # never start a Jamf call with less than this many seconds of budget left
+
 
 def _sleep(seconds):
     # Isolated so tests can stub the backoff without waiting.
     time.sleep(seconds)
 
 
-def _retry_idempotent(fn):
-    """Call fn(); retry on transient Jamf failures (429/5xx, URLError) with backoff.
+def deadline_from_context(context):
+    """Epoch seconds by which the middleware must return, or None if the Lambda context cannot report
+    its remaining time. The budget is the SMALLER of the Lambda's remaining time and API Gateway's
+    integration timeout, minus _DEADLINE_MARGIN - so a clean logged error returns before whichever
+    ceiling comes first, even if the Lambda's own timeout is later raised above API Gateway's."""
+    getter = getattr(context, "get_remaining_time_in_millis", None)
+    if not callable(getter):
+        return None
+    try:
+        budget = min(getter() / 1000.0, _APIGW_TIMEOUT)
+    except (TypeError, ValueError):
+        return None
+    return time.time() + budget - _DEADLINE_MARGIN
+
+
+def _call_timeout(deadline):
+    """Socket timeout for the next Jamf call: the per-call cap, shrunk to fit the remaining budget but
+    never below _MIN_ATTEMPT_BUDGET. With no deadline, every call is still capped at _HTTP_TIMEOUT."""
+    if deadline is None:
+        return _HTTP_TIMEOUT
+    return max(_MIN_ATTEMPT_BUDGET, min(_HTTP_TIMEOUT, deadline - time.time()))
+
+
+def _urlopen_json(req, deadline):
+    """Open req with a bounded socket timeout and parse the JSON response. A read-phase socket timeout
+    or connection drop surfaces as a bare OSError (urllib wraps only the request-send phase), so it is
+    normalized here to a URLError - matching send-phase behavior so the retry and the callers' URLError
+    handling apply uniformly. HTTPError passes through unchanged, keeping its status code."""
+    try:
+        with urllib.request.urlopen(req, timeout=_call_timeout(deadline)) as resp:
+            return json.loads(resp.read())
+    except urllib.error.URLError:
+        raise
+    except OSError as e:
+        raise urllib.error.URLError(e) from e
+
+
+def _retry_idempotent(fn, deadline=None):
+    """Call fn(); retry on transient Jamf failures (429/5xx, URLError) with backoff, but never past
+    the invocation deadline. When the budget runs out, raise the last transient error so the caller
+    returns a clean, logged 5xx instead of letting the Lambda ride to its own 30s timeout.
 
     ONLY for idempotent operations (token mint, inventory read). NEVER wrap a destructive,
-    non-idempotent write (the erase MDM command): a 5xx returned after Jamf already accepted
-    the command would make a retry send a second wipe.
+    non-idempotent write (the erase MDM command): a 5xx after Jamf already accepted the command
+    would make a retry send a second wipe.
     """
     attempt = 1
     while True:
+        if deadline is not None and deadline - time.time() <= _MIN_ATTEMPT_BUDGET:
+            raise urllib.error.URLError("jamf-middleware budget exhausted before Jamf responded")
         try:
             return fn()
         except urllib.error.HTTPError as e:
-            if e.code in _RETRY_STATUSES and attempt < _MAX_ATTEMPTS:
-                _sleep(_BACKOFF_BASE * (2 ** (attempt - 1)))
-                attempt += 1
-                continue
-            raise
-        except urllib.error.URLError:
-            # Connection/DNS/timeout before a response - safe to retry an idempotent call.
-            if attempt < _MAX_ATTEMPTS:
-                _sleep(_BACKOFF_BASE * (2 ** (attempt - 1)))
-                attempt += 1
-                continue
-            raise
+            if e.code not in _RETRY_STATUSES or attempt >= _MAX_ATTEMPTS:
+                raise
+            last = e
+        except urllib.error.URLError as e:
+            if attempt >= _MAX_ATTEMPTS:
+                raise
+            last = e
+        backoff = _BACKOFF_BASE * (2 ** (attempt - 1))
+        if deadline is not None and deadline - time.time() <= backoff + _MIN_ATTEMPT_BUDGET:
+            raise last
+        _sleep(backoff)
+        attempt += 1
 
 
 def _get_secrets_client():
@@ -72,7 +120,7 @@ def _get_credentials():
     return _cached_secrets
 
 
-def _get_token(jamf_url, client_id, client_secret, force=False):
+def _get_token(jamf_url, client_id, client_secret, force=False, deadline=None):
     """Return a bearer token, reusing a cached one across warm invocations until it nears
     expiry. Caching cuts calls to Jamf's rate-limited token endpoint during bursts. Pass
     force=True to bypass the cache after a 401 (token revoked/expired early)."""
@@ -89,10 +137,9 @@ def _get_token(jamf_url, client_id, client_secret, force=False):
         }).encode()
         req = urllib.request.Request(token_url, data=body)
         req.add_header("Content-Type", "application/x-www-form-urlencoded")
-        with urllib.request.urlopen(req) as resp:
-            return json.loads(resp.read())
+        return _urlopen_json(req, deadline)
 
-    payload = _retry_idempotent(_mint)
+    payload = _retry_idempotent(_mint, deadline=deadline)
     _cached_token = {
         "token": payload["access_token"],
         "expires_at": time.time() + int(payload.get("expires_in", 0)),
@@ -100,7 +147,7 @@ def _get_token(jamf_url, client_id, client_secret, force=False):
     return _cached_token["token"]
 
 
-def request(url, token, data=None, method="GET", retry=False):
+def request(url, token, data=None, method="GET", retry=False, deadline=None):
     """Raises urllib.error.HTTPError on HTTP errors, json.JSONDecodeError on malformed responses.
 
     retry=True wraps the call in _retry_idempotent - use ONLY for idempotent calls (GET/PATCH-set).
@@ -114,23 +161,22 @@ def request(url, token, data=None, method="GET", retry=False):
         }
         body = json.dumps(data).encode() if data else None
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
-        with urllib.request.urlopen(req) as resp:
-            return json.loads(resp.read())
+        return _urlopen_json(req, deadline)
 
-    return _retry_idempotent(_do) if retry else _do()
+    return _retry_idempotent(_do, deadline=deadline) if retry else _do()
 
 
-def _lookup_device(jamf_url, token, serial):
+def _lookup_device(jamf_url, token, serial, deadline=None):
     encoded_filter = urllib.parse.quote(f'hardware.serialNumber=="{serial}"')
     url = (
         f"{jamf_url}/api/v1/computers-inventory"
         f"?section=GENERAL&section=SECURITY"
         f"&filter={encoded_filter}"
     )
-    return request(url, token, retry=True)
+    return request(url, token, retry=True, deadline=deadline)
 
 
-def validate_device(serial, udid):
+def validate_device(serial, udid, deadline=None):
     """Authenticate with Jamf, look up the device by serial, and verify the UDID matches.
 
     Returns (context_dict, None) on success where context_dict contains:
@@ -145,20 +191,20 @@ def validate_device(serial, udid):
     jamf_url = creds["jamf_url"]
 
     try:
-        token = _get_token(jamf_url, creds["client_id"], creds["client_secret"])
+        token = _get_token(jamf_url, creds["client_id"], creds["client_secret"], deadline=deadline)
     except (urllib.error.HTTPError, urllib.error.URLError) as e:
         logger.error("Jamf auth failed: %s", e)
         return None, {"status_code": 500, "code": "JAMF_AUTH_FAILED",
                       "message": "Failed to authenticate with Jamf Pro"}
 
     try:
-        inventory = _lookup_device(jamf_url, token, serial)
+        inventory = _lookup_device(jamf_url, token, serial, deadline=deadline)
     except urllib.error.HTTPError as e:
         if e.code == 401:
             # Cached token was revoked/expired early: re-mint once and retry the lookup.
             try:
-                token = _get_token(jamf_url, creds["client_id"], creds["client_secret"], force=True)
-                inventory = _lookup_device(jamf_url, token, serial)
+                token = _get_token(jamf_url, creds["client_id"], creds["client_secret"], force=True, deadline=deadline)
+                inventory = _lookup_device(jamf_url, token, serial, deadline=deadline)
             except (urllib.error.HTTPError, urllib.error.URLError) as e2:
                 logger.error("Device lookup failed after token refresh: %s", e2)
                 return None, {"status_code": 500, "code": "LOOKUP_FAILED",
@@ -188,7 +234,7 @@ def validate_device(serial, udid):
     return {"token": token, "jamf_url": jamf_url, "device": device}, None
 
 
-def send_mdm_command(jamf_url, token, management_id, command_data):
+def send_mdm_command(jamf_url, token, management_id, command_data, deadline=None):
     """Send an MDM command to a device via the v2 MDM commands endpoint.
 
     NOT retried on failure (retry=False): this is a non-idempotent, destructive write. A 5xx
@@ -199,4 +245,4 @@ def send_mdm_command(jamf_url, token, management_id, command_data):
         "clientData": [{"managementId": management_id}],
         "commandData": command_data,
     }
-    return request(url, token, data=payload, method="POST", retry=False)
+    return request(url, token, data=payload, method="POST", retry=False, deadline=deadline)

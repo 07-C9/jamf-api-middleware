@@ -55,11 +55,11 @@ def _validate_request(body):
     return {"serial": serial, "udid": udid, "action": action}, None
 
 
-def _handle_erase(validated):
+def _handle_erase(validated, deadline=None):
     serial = validated["serial"]
     udid = validated["udid"]
 
-    ctx, error = jamf.validate_device(serial, udid)
+    ctx, error = jamf.validate_device(serial, udid, deadline=deadline)
     if error:
         return _response(error["status_code"], error["code"], error["message"])
 
@@ -81,7 +81,7 @@ def _handle_erase(validated):
             "commandType": "ERASE_DEVICE",
             "pin": "000000",
             "obliterationBehavior": "DoNotObliterate",
-        })
+        }, deadline=deadline)
     except (urllib.error.HTTPError, urllib.error.URLError) as e:
         logger.error("Erase command failed: %s serial=%s", _err_detail(e), serial)
         return _response(500, "ERASE_FAILED", "Failed to send erase command to Jamf Pro")
@@ -107,4 +107,12 @@ def lambda_handler(event, context):
         logger.info("Validation failed: %s", error)
         return _response(400, "VALIDATION_ERROR", error)
 
-    return ACTIONS[validated["action"]](validated)
+    deadline = jamf.deadline_from_context(context)
+    try:
+        return ACTIONS[validated["action"]](validated, deadline)
+    except Exception:
+        # Last-resort guard: any exception a handler did not translate (a malformed Jamf response, a
+        # Secrets Manager error, a missing env var) returns a clean, logged 500 instead of escaping as
+        # an API Gateway 502 with no forwarder-visible line. logger.exception emits an [ERROR] line.
+        logger.exception("Unhandled middleware error: action=%s", validated.get("action"))
+        return _response(500, "INTERNAL_ERROR", "Internal middleware error")
