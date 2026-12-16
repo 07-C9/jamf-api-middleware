@@ -45,6 +45,7 @@ lambda/
   test_jamf.py         # 11 tests
   test_jamf_timeout.py     # 19 tests
   test_lambda_function.py  # 20 tests
+  test_readme_example.py   # 1 test: the "Adding an action" example runs
 ```
 
 `lambda_function.py` dispatches on an `action` field through an `ACTIONS` dict. One action is included: `erase`, which sends an MDM Erase All Content and Settings command with Bootstrap Token and obliteration-behavior checks. Adding an action is a handler function and a dict entry (see below).
@@ -144,8 +145,8 @@ Write real descriptions on every resource.
 One handler function, one dict entry:
 
 ```python
-def _handle_yourthing(validated):
-    ctx, error = jamf.validate_device(validated["serial"], validated["udid"])
+def _handle_yourthing(validated, deadline=None):
+    ctx, error = jamf.validate_device(validated["serial"], validated["udid"], deadline=deadline)
     if error:
         return _response(error["status_code"], error["code"], error["message"])
     # action-specific checks, then jamf.request(...) or jamf.send_mdm_command(...)
@@ -156,7 +157,7 @@ ACTIONS = {
 }
 ```
 
-Then add an API Gateway resource for the action, and if its Jamf privileges differ, a new Jamf API role, client, and secret. `jamf.validate_device()` gives every action the same device-identity check.
+Then add an API Gateway resource for the action, and if its Jamf privileges differ, a new Jamf API role, client, and secret. `jamf.validate_device()` gives every action the same device-identity check. Pass `deadline` to every Jamf call the handler makes so the action stays inside the invocation deadline.
 
 ## Gotchas
 
@@ -170,7 +171,7 @@ Then add an API Gateway resource for the action, and if its Jamf privileges diff
 
 ## Testing
 
-The test suite needs no AWS or Jamf access: `cd lambda && python3 -m pytest` (50 tests).
+The test suite needs no AWS or Jamf access: `cd lambda && python3 -m pytest` (51 tests).
 
 Against the deployed pipeline, a fake serial like `TEST123456` exercises gateway auth, the secret read, Jamf OAuth, and the inventory lookup, and returns `DEVICE_NOT_FOUND` without touching any real device. Useful as a smoke test after infrastructure changes. Test destructive actions on a device you can afford to lose before scoping any policy wider.
 
